@@ -32,7 +32,7 @@ use std::{
     io::Cursor,
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, bail};
@@ -58,6 +58,9 @@ use crate::{
 
 /// RetroArch treats this exact message specially (it unpauses the game).
 const NO_TEXT: &str = "No text found.";
+
+/// How long the requests in progress have to finish once the app is stopping.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 struct App {
     /// The user's settings file: what differs from the shipped settings.
@@ -348,17 +351,27 @@ async fn serve(app: Arc<App>) -> anyhow::Result<()> {
     info!("listening on {} (open it in a browser for the settings)", page_url(&listen));
     // Returns normally on Ctrl+C, SIGTERM (systemctl stop) or `fukidashi stop`,
     // so the translation server we started gets stopped.
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = term.recv() => {}
-                () = quit.notified() => {}
-            }
-            info!("shutting down");
-        })
-        .await?;
+    // Requests in progress get a moment to finish, no more: a stuck translation
+    // would keep the app and that server running.
+    let stopping = Arc::new(tokio::sync::Notify::new());
+    let signalled = stopping.clone();
+    let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+            () = quit.notified() => {}
+        }
+        info!("shutting down");
+        signalled.notify_one();
+    });
+    tokio::select! {
+        result = server.into_future() => result?,
+        () = async {
+            stopping.notified().await;
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+        } => warn!("requests still in progress, stopping anyway"),
+    }
     Ok(())
 }
 
@@ -372,7 +385,7 @@ pub fn page_url(listen: &str) -> String {
 
 /// Whether Fukidashi answers at `url` (its engine API, not just any server).
 pub async fn is_running(client: &reqwest::Client, url: &str) -> bool {
-    let response = client.get(format!("{url}api/engine")).timeout(std::time::Duration::from_secs(2)).send().await;
+    let response = client.get(format!("{url}api/engine")).timeout(Duration::from_secs(2)).send().await;
     match response {
         Ok(response) if response.status().is_success() => response.json::<Value>().await.is_ok_and(|v| v.get("provider").is_some()),
         _ => false,

@@ -174,6 +174,7 @@ async fn spawn(
     if let Some(draft) = draft {
         command.arg("-md").arg(draft).args(&config.draft_args);
     }
+    stop_with_parent(&mut command);
     let mut child = command
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log))
@@ -196,6 +197,35 @@ async fn spawn(
     }
     bail!("translation server did not start within 5 minutes, see {}", log_path.display())
 }
+
+/// Has the kernel kill the server when the app ends without stopping it
+/// (killed, crashed): `kill_on_drop` does not run then. A leftover server would
+/// keep the GPU memory, and the next app, taking it for the user's own, would
+/// never stop it.
+///
+/// The signal is tied to the thread that spawns, not to the process: spawn from
+/// the runtime's main or worker threads, which last as long as the app, never
+/// from `spawn_blocking`, whose threads end when idle.
+#[cfg(target_os = "linux")]
+fn stop_with_parent(command: &mut Command) {
+    let app = std::process::id();
+    // Only async-signal-safe calls between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The app ended before the call above: no signal will come.
+            if libc::getppid() as u32 != app {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn stop_with_parent(_command: &mut Command) {}
 
 /// Resolves `owner/repo:path/in/repo` through the Hugging Face cache,
 /// downloading it the first time.

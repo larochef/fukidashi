@@ -851,6 +851,7 @@ dependencies = [
  "futures-util",
  "hf-hub",
  "image",
+ "libc",
  "oar-ocr",
  "regex",
  "reqwest",
